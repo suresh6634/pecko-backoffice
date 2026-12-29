@@ -6,6 +6,7 @@ import { requireCompany } from '../middleware/companyOnly.js'
 import { requireAdmin } from '../middleware/adminOnly.js'
 import { bomCheckUpload } from '../middleware/upload.js'
 import { checkBom, publicReport, buildCorrectedBom } from '../services/bomChecker.js'
+import { markMissingItems } from '../services/bomCheckerFiles.js'
 import { logBomCheck, getBomCheckStats } from '../services/bomCheckerAnalytics.js'
 
 const router = Router()
@@ -46,6 +47,26 @@ const choicesSchema = z.record(z.object({
   duration: z.union([z.string().max(20), z.number()]).optional(),
 }))
 
+const sendWorkbook = (res, file, original, suffix) => {
+  const name = `${path.parse(original.originalname).name}-${suffix}.xlsx`
+  res.set('Content-Disposition', `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, '')}"`)
+  res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').send(file)
+}
+
+// POST /api/bom-checker/missing — the same files → the customer's BOM with the items missing
+// from it added in red, to send to the customer.
+router.post('/missing', uploadAll, async (req, res, next) => {
+  try {
+    const buffers = buffersOf(req)
+    const { missing, customerSheet } = await checkBom(buffers)
+    if (!missing.length) return res.status(400).json({ error: "Nothing is missing from the customer's BOM." })
+    sendWorkbook(res, await markMissingItems(buffers.customer, customerSheet, missing), req.files.customer[0], 'missing-items')
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message })
+    next(err)
+  }
+})
+
 // POST /api/bom-checker/download — the same files + `choices` → the corrected Pecko BOM.
 router.post('/download', uploadAll, async (req, res, next) => {
   try {
@@ -53,9 +74,7 @@ router.post('/download', uploadAll, async (req, res, next) => {
     try { raw = JSON.parse(req.body.choices || '{}') } catch { raw = null }
     const choices = choicesSchema.parse(raw)
     const file = await buildCorrectedBom(await checkBom(buffersOf(req)), choices)
-    const name = `${path.parse(req.files.pecko[0].originalname).name}-corrected.xlsx`
-    res.set('Content-Disposition', `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, '')}"`)
-    res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').send(file)
+    sendWorkbook(res, file, req.files.pecko[0], 'corrected')
   } catch (err) {
     if (err.status) return res.status(err.status).json({ error: err.message })
     next(err)

@@ -74,14 +74,20 @@ const cellText = cell => {
   return String(v).trim()
 }
 
+async function openWorkbook(buffer) {
+  const workbook = new ExcelJS.Workbook()
+  // ExcelJS can't open old .xls; round-trip anything that isn't a zip through SheetJS
+  const isXlsx = buffer[0] === 0x50 && buffer[1] === 0x4b
+  await workbook.xlsx.load(isXlsx ? buffer : xlsx.write(xlsx.read(buffer, { type: 'buffer' }), { type: 'buffer', bookType: 'xlsx' }))
+  return workbook
+}
+
 // → { workbook, sheet, col, product, lines, ops }. The ExcelJS workbook is kept so the
 // corrected file is the uploaded one with cells changed, not a rebuilt lookalike.
 export async function readPeckoBom(buffer) {
-  const workbook = new ExcelJS.Workbook()
+  let workbook
   try {
-    // ExcelJS can't open old .xls; round-trip anything that isn't a zip through SheetJS
-    const isXlsx = buffer[0] === 0x50 && buffer[1] === 0x4b
-    await workbook.xlsx.load(isXlsx ? buffer : xlsx.write(xlsx.read(buffer, { type: 'buffer' }), { type: 'buffer', bookType: 'xlsx' }))
+    workbook = await openWorkbook(buffer)
   } catch {
     throw httpError('The Pecko BOM could not be opened. Upload the Excel file exported from Odoo.')
   }
@@ -126,6 +132,7 @@ const CUSTOMER_HEADERS = {
   mpn: ['mfr pn', 'mfg part no', 'manufacturer part no', 'manufacturer part number', 'mpn'],
   refDes: ['ref designator'],
   itemType: ['item type'],
+  comments: ['comments / implementation', 'comments', 'remarks'],
 }
 const real = v => (/^(undefined|n\/?a|none|-)?$/i.test(v) ? '' : v)
 
@@ -175,10 +182,65 @@ export function readCustomerBom(buffer) {
     const bom = readCustomerSheet(xlsx.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: '' }))
     if (!bom?.items.length) return []
     const isDeleted = i => /^(DELETE|REMOVE)/.test(i.action)
-    return [{ ...bom, part: bom.part || name, items: bom.items.filter(i => !isDeleted(i)), deleted: bom.items.filter(isDeleted) }]
+    return [{ ...bom, sheet: name, part: bom.part || name, items: bom.items.filter(i => !isDeleted(i)), deleted: bom.items.filter(isDeleted) }]
   })
   if (!boms.length) {
     throw httpError('No BOM table found in the customer\'s BOM. It needs a header row with "Item Seq" (or "Find No") and "Qty".')
   }
   return boms
+}
+
+const RED = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFC00000' } }
+export const markRed = cell => {
+  cell.style = { ...cell.style, fill: RED, font: { ...cell.font, bold: true, color: { argb: 'FFFFFFFF' } } }
+}
+
+// A copy of the customer's own file with the items missing from it inserted in red, to send
+// back to them. The customer sees this file, so Pecko's own part numbers never go in.
+export async function markMissingItems(buffer, sheetName, missing) {
+  const workbook = await openWorkbook(buffer)
+  const ws = workbook.getWorksheet(sheetName)
+  let head = 0
+  let col = {}
+  for (let r = 1; r <= ws.rowCount && !head; r++) {
+    const cells = {}
+    ws.getRow(r).eachCell((c, n) => { cells[norm(cellText(c))] ??= n })
+    col = Object.fromEntries(Object.entries(CUSTOMER_HEADERS).map(([k, names]) => [k, cells[names.find(n => cells[n])]]))
+    if (col.seq && col.qty) head = r
+  }
+  const width = ws.getRow(head).cellCount
+  if (!col.comments) {
+    col.comments = width + 1
+    const cell = ws.getRow(head).getCell(col.comments)
+    cell.value = 'Comments'
+    cell.style = { ...ws.getRow(head).getCell(col.seq).style }
+  }
+  // Same columns as this file's own rows: K&S keeps maker/part number under Ref Designator/Item Type
+  const kns = col.refDes && col.itemType
+  for (const m of missing) {
+    let at = head + 1
+    for (let r = head + 1; r <= ws.rowCount; r++) {
+      const seq = Number(cellText(ws.getRow(r).getCell(col.seq)))
+      if (seq && seq < m.seq) at = r + 1
+    }
+    ws.insertRow(at, [])
+    const row = ws.getRow(at)
+    const like = ws.getRow(at > head + 1 ? at - 1 : at + 1)
+    const values = {
+      action: 'MISSING', seq: m.seq, item: m.item, desc: m.desc, qty: m.qty, uom: m.uom,
+      [kns ? 'refDes' : 'mfr']: m.mfr, [kns ? 'itemType' : 'mpn']: m.mpn,
+      comments: `ITEM ${m.seq} IS MISSING FROM THIS BOM. It is shown ${m.onDrawing} time${m.onDrawing > 1 ? 's' : ''} on the drawing. ${m.from ? `Details are taken from your BOM for ${m.from}.` : 'Details are our proposal.'} Please confirm and add it.`,
+    }
+    for (const [k, v] of Object.entries(values)) if (col[k]) row.getCell(col[k]).value = v
+    for (let c = 1; c <= Math.max(width, col.comments); c++) {
+      row.getCell(c).style = { ...like.getCell(c).style }
+      markRed(row.getCell(c))
+    }
+    const note = row.getCell(col.comments)
+    note.alignment = { wrapText: true, vertical: 'top' }
+    row.height = 75
+    ws.getColumn(col.comments).width = Math.max(ws.getColumn(col.comments).width || 0, 45)
+  }
+  workbook.views = [{ activeTab: workbook.worksheets.indexOf(ws) }]
+  return Buffer.from(await workbook.xlsx.writeBuffer())
 }

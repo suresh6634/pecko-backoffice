@@ -93,17 +93,15 @@ export default function BomChecker() {
     }
   }
 
-  async function download() {
+  async function save(endpoint, form, name) {
     setDownloading(true)
     setError('')
     try {
-      const form = formWith(files)
-      form.append('choices', JSON.stringify(Object.fromEntries(report.fixes.filter(f => ticked[f.id]).map(f => [f.id, inputs[f.id] || {}]))))
-      const res = await api.post('/bom-checker/download', form, { responseType: 'blob' })
+      const res = await api.post(`/bom-checker/${endpoint}`, form, { responseType: 'blob' })
       const url = URL.createObjectURL(res.data)
       const a = document.createElement('a')
       a.href = url
-      a.download = `${files.pecko.name.replace(/\.[^.]+$/, '')}-corrected.xlsx`
+      a.download = name
       a.click()
       URL.revokeObjectURL(url)
     } catch (err) {
@@ -115,6 +113,14 @@ export default function BomChecker() {
       setDownloading(false)
     }
   }
+
+  const stem = file => file.name.replace(/\.[^.]+$/, '')
+  function download() {
+    const form = formWith(files)
+    form.append('choices', JSON.stringify(Object.fromEntries(report.fixes.filter(f => ticked[f.id]).map(f => [f.id, inputs[f.id] || {}]))))
+    return save('download', form, `${stem(files.pecko)}-corrected.xlsx`)
+  }
+  const downloadMissing = () => save('missing', formWith(files), `${stem(files.customer)}-missing-items.xlsx`)
 
   const setInput = (id, key, value) => setInputs(s => ({ ...s, [id]: { ...s[id], [key]: value } }))
   const fixes = report?.fixes.filter(f => !isQc(f)) || []
@@ -160,6 +166,43 @@ export default function BomChecker() {
               {downloading ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />} {t('bc.download')}
             </button>
           </div>
+
+          {report.missing.length > 0 && (
+            <section aria-label={t('bc.missingTitle')} className="bg-red-700 text-white rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-start gap-3">
+                <AlertTriangle size={22} className="shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1">
+                  <h2 className="text-lg font-bold">{t('bc.missingTitle')}</h2>
+                  <p className="text-sm">{t('bc.missingHint', { part: p.part })}</p>
+                </div>
+                <button onClick={downloadMissing} disabled={downloading}
+                  className="flex items-center gap-2 bg-white hover:bg-red-50 disabled:opacity-60 text-red-800 px-4 py-2 rounded-lg text-sm font-semibold transition-colors">
+                  <Download size={16} /> {t('bc.missingDownload')}
+                </button>
+              </div>
+              {report.missing.map(m => (
+                <div key={m.seq} className="border-t border-white/40 pt-4">
+                  <p className="font-bold mb-3">{t('bc.missingItem', { n: m.seq })}: {m.desc}</p>
+                  <dl className="grid grid-cols-2 lg:grid-cols-4 gap-x-6 gap-y-3 text-sm">
+                    {[
+                      ['missingCustomerNo', m.item],
+                      ['missingMaker', m.mfr],
+                      ['missingMpn', m.mpn],
+                      ['missingQty', `${m.qty} ${m.uom}`],
+                      ['missingDrawing', t('bc.missingTimes', { n: m.onDrawing })],
+                      ['missingFrom', m.from ? t('bc.missingFromCustomer', { part: m.from }) : t('bc.missingFromPecko')],
+                      ['missingPecko', m.pecko ? `${m.pecko.mpn} (${m.pecko.ref}), ${m.pecko.qty} ${m.pecko.uom}` : ''],
+                    ].map(([k, v]) => (
+                      <div key={k} className="min-w-0">
+                        <dt className="text-xs text-red-100">{t(`bc.${k}`)}</dt>
+                        <dd className="font-bold break-words">{v || '—'}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              ))}
+            </section>
+          )}
 
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
             <Stat label={t('bc.statFixes')} value={report.counts.discrepancies} tone={report.counts.discrepancies ? 'text-red-300' : 'text-emerald-300'} sub={t('bc.selected', { n: selected.length })} />
@@ -309,14 +352,14 @@ export default function BomChecker() {
                   </thead>
                   <tbody>
                     {report.parts.map((r, i) => (
-                      <tr key={i} className={cn('align-top', i % 2 === 0 ? 'bg-navy-900' : 'bg-navy-800/50')}>
+                      <tr key={i} className={cn('align-top', r.customer?.omitted ? 'bg-red-700 font-bold [&_*]:!text-white' : i % 2 === 0 ? 'bg-navy-900' : 'bg-navy-800/50')}>
                         <td className="px-4 py-3 font-mono text-slate-200">{r.pos}</td>
                         <td className="px-4 py-3">{r.customer ? <><p className="font-mono text-slate-100 whitespace-nowrap">{r.customer.mpn || r.customer.item}</p><p className="text-xs text-slate-500">{r.customer.desc}</p></> : '—'}</td>
                         <td className="px-4 py-3 font-mono text-slate-300 whitespace-nowrap">{r.customer ? `${r.customer.qty} ${r.customer.uom}` : '—'}</td>
                         <td className="px-4 py-3 font-mono text-xs text-slate-400 whitespace-nowrap">{r.pecko?.ref || '—'}</td>
                         <td className="px-4 py-3">{r.pecko ? <><p className="font-mono text-slate-100 whitespace-nowrap">{r.pecko.mpn}</p><p className="text-xs text-slate-500">{r.pecko.desc}</p></> : '—'}</td>
                         <td className="px-4 py-3 font-mono text-slate-300 whitespace-nowrap">{r.pecko ? `${r.pecko.qty} ${r.pecko.uom}` : '—'}</td>
-                        <td className="px-4 py-3"><span className={cn('text-xs px-2 py-0.5 rounded-full whitespace-nowrap', PART_TONE[r.status])}>{t(`bc.part_${r.status}`)}</span></td>
+                        <td className="px-4 py-3"><span className={cn('text-xs px-2 py-0.5 rounded-full whitespace-nowrap', r.customer?.omitted ? 'bg-red-900' : PART_TONE[r.status])}>{t(r.customer?.omitted ? 'bc.part_missing' : `bc.part_${r.status}`)}</span></td>
                         <td className="px-4 py-3 text-slate-400 min-w-60">{r.note}</td>
                       </tr>
                     ))}

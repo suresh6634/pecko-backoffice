@@ -9,7 +9,7 @@
 //  - two lines at one position with one at quantity 0 = an approved alternate, not an error
 //  - quantity 0 "removes" a line (an Odoo import can't delete lines by leaving them out)
 import { parseDrawing } from './drawingParser.js'
-import { readPeckoBom, readCustomerBom, convertQty, sameQty, samePart, httpError } from './bomCheckerFiles.js'
+import { readPeckoBom, readCustomerBom, convertQty, sameQty, samePart, httpError, markRed } from './bomCheckerFiles.js'
 import { STEPS, buildContext, buildWorkflow, categoryOf, fillPartNo, usedPins } from './bomWorkflow.js'
 
 export const PART_PLACEHOLDER = 'PECKO P/N NEEDED'
@@ -81,6 +81,7 @@ export function compare(pecko, boms, drawing) {
   // ---------- parts ----------
   const ballooned = seq => drawing.balloons.filter(b => b.item === seq).length
   const items = bom.items.map(i => ({ ...i }))
+  const missing = []
   // Items the drawing and a sister variant's BOM (or Pecko) have, but this BOM leaves out
   const siblings = boms.filter(b => b !== bom).flatMap(b => b.items.map(i => ({ ...i, from: b.part })))
   for (const seq of new Set(drawing.balloons.map(b => b.item))) {
@@ -91,7 +92,16 @@ export function compare(pecko, boms, drawing) {
     }
     const sister = siblings.find(i => i.seq === seq)
     const line = lines.find(l => l.pos === seq)
-    if (!sister && !line) continue
+    if (!sister && !line) {
+      review('Drawing', `Number ${seq} on the drawing matches no BOM item`, `If it is an item balloon, item ${seq} is missing from every BOM. Check the drawing.`)
+      continue
+    }
+    const known = sister || line
+    missing.push({
+      seq, item: sister?.item || '', desc: known.desc, qty: known.qty, uom: known.uom, mfr: known.mfr, mpn: known.mpn,
+      from: sister?.from || '', onDrawing: ballooned(seq),
+      pecko: line ? { ref: line.ref, mpn: line.mpn, mfr: line.mfr, qty: line.qty, uom: line.uom } : null,
+    })
     items.push({ ...(sister || { seq, item: '', desc: line.desc, qty: line.qty, uom: line.uom, mfr: line.mfr, mpn: line.mpn }), omitted: true })
     review('Customer BOM', `Item ${seq} is missing from the customer's BOM`, `The drawing shows item ${seq} (× ${ballooned(seq)})${sister ? `, and the customer's BOM for ${sister.from} lists it (${sister.mpn || sister.item}, qty ${sister.qty} ${sister.uom})` : ''}, but the BOM for ${bom.part} does not. Pecko's line was kept. Ask the customer to confirm.`)
   }
@@ -386,6 +396,7 @@ export function compare(pecko, boms, drawing) {
       customerRev: bom.rev, drawingNo: drawing.drawingNo, drawingRev: drawing.rev,
     },
     counts: { discrepancies, reviews: reviews.length, steps: workflow.length, qc: qc.length, qcMissing: qc.filter(q => q.basis === 'missing').length, parts: parts.length },
+    customerSheet: bom.sheet, missing,
     parts, workflow, extraOps, fixes, reviews, passed,
     drawing: { hasText: drawing.hasText, connectors: drawing.connectors, notes: drawing.notes },
   }
@@ -471,8 +482,9 @@ export async function buildCorrectedBom(report, choices) {
     }),
     ...report.reviews.map(r => ['To confirm', r.area, r.title, '', r.detail, '']),
   ])
-  addSheet(workbook, 'Parts Check', [['Position', 10], ['Customer Item', 20], ['Customer MPN', 22], ['Customer Qty', 14], ['Pecko P/N', 24], ['Pecko MPN', 26], ['Pecko Qty (before)', 18], ['Result', 12], ['Remarks', 60]],
-    report.parts.map(p => [p.pos, p.customer?.item || '', p.customer?.mpn || '', p.customer ? `${p.customer.qty} ${p.customer.uom}` : '', p.pecko?.ref || '', p.pecko?.mpn || '', p.pecko ? `${p.pecko.qty} ${p.pecko.uom}` : '', p.status.toUpperCase(), p.note]))
+  const partsSheet = addSheet(workbook, 'Parts Check', [['Position', 10], ['Customer Item', 20], ['Customer MPN', 22], ['Customer Qty', 14], ['Pecko P/N', 24], ['Pecko MPN', 26], ['Pecko Qty (before)', 18], ['Result', 12], ['Remarks', 60]],
+    report.parts.map(p => [p.pos, p.customer?.item || '', p.customer?.mpn || '', p.customer ? `${p.customer.qty} ${p.customer.uom}` : '', p.pecko?.ref || '', p.pecko?.mpn || '', p.pecko ? `${p.pecko.qty} ${p.pecko.uom}` : '', p.customer?.omitted ? 'MISSING' : p.status.toUpperCase(), p.customer?.omitted ? `MISSING FROM THE CUSTOMER'S BOM. ${p.note}` : p.note]))
+  report.parts.forEach((p, i) => { if (p.customer?.omitted) partsSheet.getRow(i + 2).eachCell({ includeEmpty: true }, markRed) })
   const BASIS = { customer: 'Customer document', standard: 'Standard workmanship', missing: 'VALUE NEEDED' }
   const pmp = addSheet(workbook, 'Workflow & QC', [['Step', 7], ['Operation', 34], ['Work Center', 22], ['In Pecko BOM', 14], ['Parts', 28], ['Process requirement', 46], ['QC: what to check', 36], ['Specification / precision', 56], ['How to check', 34], ['Source', 32], ['Basis', 20]],
     report.workflow.flatMap((w, i) => (w.qc.length ? w.qc : [{}]).map((q, j) => [

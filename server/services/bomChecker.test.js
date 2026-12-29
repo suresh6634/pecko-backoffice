@@ -1,7 +1,7 @@
 import xlsx from 'xlsx'
 import ExcelJS from 'exceljs'
 import { interpretDrawing } from './drawingParser.js'
-import { readPeckoBom, readCustomerBom, convertQty, samePart } from './bomCheckerFiles.js'
+import { readPeckoBom, readCustomerBom, convertQty, samePart, markMissingItems } from './bomCheckerFiles.js'
 import { compare, buildCorrectedBom, htmlToText, PART_PLACEHOLDER } from './bomChecker.js'
 
 // Made-up cable: 2-pair cable, 3 wires used (Yellow is spare), 3 terminals at P2.
@@ -182,6 +182,29 @@ test('unticked fixes leave the file alone; a missing Pecko P/N is marked, not gu
   expect(none.columnCount).toBe(17)
   const noRef = (await reload(await buildCorrectedBom(await run(), { 'part-10': {} }))).worksheets[0]
   expect(noRef.getCell('F2').value).toBe(PART_PLACEHOLDER)
+})
+
+test("items missing from the customer's BOM are detailed, and marked red in a copy of their file", async () => {
+  const short = CUSTOMER.filter(r => Number(r[1]) !== 60)
+  const file = book({ A: customerSheet('X-100-A00-00', short), B: customerSheet('X-100-B00-00', CUSTOMER) })
+  const r = await run(pecko(), readCustomerBom(file))
+  expect(r.missing).toEqual([{
+    seq: 60, item: 'C-6', desc: 'TBG,SHRINK', qty: 20, uom: 'mm', mfr: 'ACME', mpn: 'TUBE-1', from: 'X-100-B00-00', onDrawing: 1,
+    pecko: { ref: 'P-TUBE', mpn: 'TUBE-1', mfr: 'ACME', qty: 0.02, uom: 'm' },
+  }])
+
+  const wb = await reload(await markMissingItems(file, r.customerSheet, r.missing))
+  const ws = wb.getWorksheet('A')
+  expect(ws.getColumn(2).values.slice(4).map(Number)).toEqual([10, 10, 20, 30, 60, 70])
+  const row = ws.getRow(8)
+  expect(row.values.slice(1, 9)).toEqual(['MISSING', 60, 'C-6', 'TBG,SHRINK', 20, 'mm', 'ACME', 'TUBE-1'])
+  expect(row.getCell(10).value).toContain('taken from your BOM for X-100-B00-00')
+  for (let c = 1; c <= 10; c++) expect(row.getCell(c).fill.fgColor.argb).toBe('FFC00000')
+  expect(ws.getRow(9).getCell(1).fill?.fgColor?.argb).not.toBe('FFC00000')
+  expect(JSON.stringify(ws.getSheetValues())).not.toContain('P-TUBE') // Pecko data stays out
+  expect(wb.getWorksheet('B').rowCount).toBe(9)
+
+  expect((await run()).missing).toEqual([])
 })
 
 test('files that do not belong together, and unreadable drawings, are called out', async () => {
